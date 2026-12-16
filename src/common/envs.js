@@ -18,7 +18,9 @@ const allowPrivateRepos = process.env.ALLOW_PRIVATE_REPOS === "true";
 
 // With include_all_commits, count the user's commits on every branch of every
 // repository they own (forks too) instead of using commit search, which only
-// sees default branches of non-forks. Costs a few hundred REST requests.
+// sees default branches of non-forks. Costs at least one REST request per
+// repo/branch walked, so stats.js hard-caps the walk and falls back to
+// commit search when a cap is hit.
 const countAllBranchCommits = process.env.COUNT_ALL_BRANCH_COMMITS === "true";
 
 export {
