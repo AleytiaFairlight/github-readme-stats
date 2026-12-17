@@ -13,6 +13,26 @@ import { request } from "../common/http.js";
 
 dotenv.config();
 
+// Hard caps for the opt-in all-branches commit walk (COUNT_ALL_BRANCH_COMMITS).
+// `include_all_commits` is request-controlled on an unauthenticated endpoint
+// and cache-busting query params can repeat the walk, so an unbounded walk
+// lets anyone burn large numbers of PAT REST calls for a crafted username.
+// These caps bound one stats fetch; hitting any cap falls back to the
+// single-call commit search (`fetchTotalCommits`) instead of failing the card
+// or returning a partial count.
+// Total REST page requests (branch listings + commit listings) per walk.
+// The search fallback adds at most one further request after a cap is hit.
+const MAX_COMMIT_FETCH_REQUESTS = 100;
+// Pages followed for a single list endpoint (branches, or commits on one
+// branch). Requests use per_page=100, so this bounds one listing at 1000 items.
+const MAX_PAGES_PER_LISTING = 10;
+// Repositories whose branches are walked, and branches walked per repository.
+const MAX_REPOS_WALKED = 100;
+const MAX_BRANCHES_PER_REPO = 50;
+// GraphQL pages used to list owned repositories (100 repositories per page),
+// including pages that return no nodes.
+const MAX_REPO_PAGES = 10;
+
 // GraphQL queries.
 const GRAPHQL_REPOS_FIELD = `
   repositories(first: 100, ownerAffiliations: OWNER, orderBy: {direction: DESC, field: STARGAZERS}, after: $after) {
@@ -180,22 +200,44 @@ const fetchTotalCommits = (variables, token) => {
 };
 
 /**
- * Fetch every page of a REST list endpoint.
+ * Fetch up to a capped number of pages of a REST list endpoint.
  *
  * @param {string} url First page URL.
  * @param {string} token GitHub token.
- * @returns {Promise<any[]>} All items.
+ * @param {object} [options] Pagination caps.
+ * @param {number} [options.maxPages] Maximum pages to fetch for this listing.
+ * @param {{ remaining: number, exceeded: boolean }} [options.budget] Shared
+ * request budget, mutated in place. `exceeded` is set when a cap stops the
+ * walk before its `Link` chain ends; callers must check it and discard the
+ * partial items. Without a budget only the per-listing cap applies.
+ * @returns {Promise<any[]>} Up to `maxPages` pages of items.
  */
-const fetchAllPages = async (url, token) => {
+const fetchAllPages = async (url, token, options = {}) => {
+  const { maxPages = MAX_PAGES_PER_LISTING, budget } = options;
   const items = [];
   /** @type {string | undefined} */
   let next = url;
+  let pagesFetched = 0;
   while (next) {
+    if (pagesFetched >= maxPages) {
+      if (budget) {
+        budget.exceeded = true;
+      }
+      break;
+    }
+    if (budget && budget.remaining <= 0) {
+      budget.exceeded = true;
+      break;
+    }
     const res = await axios({
       method: "get",
       url: next,
       headers: { Authorization: `token ${token}` },
     });
+    pagesFetched++;
+    if (budget) {
+      budget.remaining--;
+    }
     items.push(...res.data);
     next = /<([^>]+)>;\s*rel="next"/.exec(res.headers.link || "")?.[1];
   }
@@ -206,13 +248,19 @@ const fetchAllPages = async (url, token) => {
  * Count the user's commits on all branches of every repository they own,
  * forks included. Commits reachable from several branches count once.
  *
+ * The walk is hard-capped (see MAX_* constants above). If any cap is hit
+ * before the walk completes, the partial count is discarded and the result
+ * of the single-call commit search is returned instead, in the same shape.
+ *
  * @param {object} variables Fetcher variables.
  * @param {string} token GitHub token.
  * @returns {Promise<{ data: { total_count: number } }>} Total in the same shape as commit search.
  */
 const fetchAllBranchCommits = async (variables, token) => {
+  const budget = { remaining: MAX_COMMIT_FETCH_REQUESTS, exceeded: false };
   const repos = [];
   let after = null;
+  let repoPagesFetched = 0;
   do {
     const res = await request(
       {
@@ -233,27 +281,61 @@ const fetchAllBranchCommits = async (variables, token) => {
       // Let the retryer see rate limit and auth errors.
       return res;
     }
+    repoPagesFetched++;
     const page = res.data.data.user.repositories;
     repos.push(...page.nodes.map((node) => node.nameWithOwner));
     after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
-  } while (after);
+    if (repos.length > MAX_REPOS_WALKED) {
+      budget.exceeded = true;
+    }
+    if (after && repoPagesFetched >= MAX_REPO_PAGES) {
+      budget.exceeded = true;
+    }
+  } while (after && !budget.exceeded);
 
-  const shas = new Set();
-  const api = "https://api.github.com/repos";
-  for (const repo of repos) {
-    const branches = await fetchAllPages(
-      `${api}/${repo}/branches?per_page=100`,
-      token,
-    );
-    for (const branch of branches) {
-      const commits = await fetchAllPages(
-        `${api}/${repo}/commits?sha=${encodeURIComponent(branch.name)}&author=${variables.login}&per_page=100`,
+  if (!budget.exceeded) {
+    const shas = new Set();
+    const api = "https://api.github.com/repos";
+    for (const repo of repos) {
+      if (budget.exceeded) {
+        break;
+      }
+      const branches = await fetchAllPages(
+        `${api}/${repo}/branches?per_page=100`,
         token,
+        { budget },
       );
-      commits.forEach((commit) => shas.add(commit.sha));
+      if (budget.exceeded) {
+        break;
+      }
+      if (branches.length > MAX_BRANCHES_PER_REPO) {
+        budget.exceeded = true;
+        break;
+      }
+      for (const branch of branches) {
+        if (budget.exceeded) {
+          break;
+        }
+        const commits = await fetchAllPages(
+          `${api}/${repo}/commits?sha=${encodeURIComponent(branch.name)}&author=${variables.login}&per_page=100`,
+          token,
+          { budget },
+        );
+        if (budget.exceeded) {
+          break;
+        }
+        commits.forEach((commit) => shas.add(commit.sha));
+      }
+    }
+    if (!budget.exceeded) {
+      return { data: { total_count: shas.size } };
     }
   }
-  return { data: { total_count: shas.size } };
+
+  logger.log(
+    "All-branch commit walk exceeded its request caps; falling back to commit search.",
+  );
+  return fetchTotalCommits(variables, token);
 };
 
 /**
@@ -416,5 +498,13 @@ const fetchStats = async (
   return stats;
 };
 
-export { fetchStats };
+export {
+  fetchStats,
+  fetchAllBranchCommits,
+  MAX_COMMIT_FETCH_REQUESTS,
+  MAX_PAGES_PER_LISTING,
+  MAX_REPOS_WALKED,
+  MAX_BRANCHES_PER_REPO,
+  MAX_REPO_PAGES,
+};
 export default fetchStats;
